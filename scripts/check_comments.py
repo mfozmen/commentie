@@ -81,6 +81,7 @@ def comments_in(lines, ext):
     is_doc = False
     block_id = 0
     prev_was_comment = False
+    # shortcut: only the diff run is seen, so a "(" on an unchanged line above is missed; read the file to fix.
     prev_code = ""
     for i, raw in enumerate(lines):
         line = raw.strip()
@@ -139,7 +140,8 @@ def comments_in(lines, ext):
                         text = line[pos + len(m):].strip()
                         is_doc = line[pos:].startswith(DOC_OPENERS)
                         break
-        if raw.strip() and not (open_block and not open_block[2]):
+        if raw.strip() and not (open_block and not open_block[2]) \
+                and not raw.strip().startswith(tuple(line_marks)):
             prev_code = raw.strip()
         if text is None:
             prev_was_comment = False
@@ -382,6 +384,7 @@ def self_test():
     assert reasons("a.py", ['q = """a""" + """', "# previously inside string", '"""']) == []
     assert reasons("a.py", ["run(", '    """', "    SELECT 1;", "    # previously", '    """', ")"]) == []
     assert reasons("a.py", ["def f():", '    """previously a dict"""']) == [(2, "history")]
+    assert reasons("a.py", ["# see foo,", '"""previously a dict"""']) == [(2, "history")]
     # real why / trap / coupling comments pass
     good = [
         ("a.py", "# Sleep before retry: the API rate-limits bursts under 200ms."),
