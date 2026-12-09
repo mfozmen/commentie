@@ -129,7 +129,7 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
 from [Conventional Commits](https://www.conventionalcommits.org/). PRs are
 squash-merged, so the PR title is the commit: `feat: ...` bumps the minor
 version, `fix: ...` the patch, `feat!: ...` or a `BREAKING CHANGE:` footer the
-minor while below 1.0. `docs`, `ci`, `chore`, `test` and `refactor` release
+major. `docs`, `ci`, `chore`, `test` and `refactor` release
 nothing on their own. After each merge to `main`, release-please updates a
 release PR that bumps `.claude-plugin/plugin.json`, `package.json` and
 `CHANGELOG.md`; merging it tags `vX.Y.Z` and publishes the GitHub release.
