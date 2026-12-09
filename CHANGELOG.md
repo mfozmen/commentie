@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.0](https://github.com/mfozmen/commentie/compare/v0.2.1...v1.0.0) (2026-12-09)
+
+
+### Bug Fixes
+
+* cut false positives, scope the hook to the edit, make the critic work in worktrees ([#10](https://github.com/mfozmen/commentie/issues/10)) ([f148be1](https://github.com/mfozmen/commentie/commit/f148be1fe69bc5fb102826a8904494caa88f56cd))
+
+
+### Documentation
+
+* breaking changes bump the major from 1.0 on ([#12](https://github.com/mfozmen/commentie/issues/12)) ([422b135](https://github.com/mfozmen/commentie/commit/422b135261201901f151cd406daa0f1a0a2a928e))
+
 ## [0.2.1](https://github.com/mfozmen/commentie/compare/v0.2.0...v0.2.1) (2026-10-21)
 
 
