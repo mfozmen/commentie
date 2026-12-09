@@ -9,7 +9,7 @@ plain.
 
 AI-written code fills with narrative comments, and reviews then loop on fixing
 prose. commentie teaches the rule while code is written, cleans up on demand,
-and guards cheaply: a stdlib script first, a cheap read-only critic second, and
+and guards cheaply: a stdlib script first, a cheap critic that never edits code second, and
 the critic warns once per branch and never blocks.
 
 ## The rule
@@ -25,7 +25,7 @@ docblocks that restate the signature.
 |---|---|
 | Rule | The writing rule, with examples in Python, TypeScript, C#, Go and SQL. |
 | Cleanup | Deletes narration and history, shortens the rest, keeps every why, trap and coupling. Never touches code. Lists what it was unsure about instead of deleting it. |
-| Critic | Read-only review of the comments a diff range added. One WARNING finding, raised once per branch. |
+| Critic | Review (never edits code) of the comments a diff range added. One WARNING finding, raised once per branch. |
 | Script | Stdlib, no dependencies. Flags history words, bare issue refs, commented-out code and long blocks in the added lines of a diff. |
 | Hook | Off by default. Runs the script after an edit and shows findings as a warning. Never blocks. |
 | Install | Adds the rule to CLAUDE.md or AGENTS.md and offers pre-commit or CI wiring. Asks before every change. |
@@ -40,7 +40,8 @@ docblocks that restate the signature.
 - Rule: the `commentie:comments` skill, loaded when Claude edits code.
 - Cleanup: `/commentie:cleanup [range | path]`.
 - Install: `/commentie:install`.
-- Critic: the read-only `commentie:comment-critic` agent, on Haiku.
+- Critic: the `commentie:comment-critic` agent, on Haiku. It never edits code;
+  it keeps its once-per-branch state under the git directory, on this machine only.
 
 The after-edit hook is off by default. Enable it with
 `/plugin configure commentie@devkit` and turn on "Check comments after each
@@ -67,7 +68,7 @@ registers itself; no files are copied into the project.
 - Rule: the same rule, injected into the system prompt.
 - Cleanup: `/commentie-cleanup [range | path]`.
 - Install: `/commentie-install`.
-- Critic: the read-only `comment-critic` subagent, using your default model
+- Critic: the `comment-critic` subagent (never edits code), using your default model
   unless pinned.
 
 The after-edit hook is off by default. Add options as the second element of the
@@ -98,7 +99,8 @@ python scripts/check_comments.py --self-test
 
 Output is `file:line: reason`. Exit code is 0 unless `--strict`.
 Skip patterns with a `.commentie-allow` file at the repo root, one regex per
-line. Change the long-block threshold with `--max-block N` (default 5).
+line. Lines starting with `# ` are notes; a regex like `#\d+` is kept. Change
+the long-block threshold with `--max-block N` (default 5).
 
 ## Evals
 

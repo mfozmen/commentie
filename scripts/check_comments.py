@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 LINE_MARKERS = {
     "#": {"py", "rb", "sh", "bash", "zsh", "yaml", "yml", "toml", "pl", "r", "ps1",
@@ -30,13 +31,18 @@ BLOCK_MARKERS = {
 }
 DOC_OPENERS = ("/**", "///", '"""', "'''")
 
+# "previously", "used to" and "no longer" also appear mid-sentence in real traps ("Token used to sign"),
+# so mid-sentence they count only with a subject or in a past-state phrase.
 HISTORY = re.compile(
-    r"(?<![\w-])(previously|changed (from|to|in|since)|now we|fix(ed|es) (a |the )?(bug|issue|crash|typo)"
-    r"|used to|no longer|new:|old:|old (code|version|implementation|way)|renamed from|moved from"
+    r"^(previously|used to|no longer)(?![\w-])"
+    r"|(?<![\w-])((this|it|we|that|they|which) used to|used to be|(was|were) previously"
+    r"|no longer (needed|used|required|necessary))(?![\w-])"
+    r"|(?<![\w-])(changed (from|to|in|since)|now we|fix(ed|es) (a |the )?(bug|issue|crash|typo)"
+    r"|new:|old:|old (code|version|implementation|way)|renamed from|moved from"
     r"|refactored (from|out)|was (removed|added|replaced))(?![\w-])", re.I)
 ISSUE_ONLY = re.compile(
     r"^(see |fixes |closes |refs? |resolves |related:? )?"
-    r"(#\d+|[A-Z][A-Z0-9]+-\d+|https?://\S+/(issues|pull|browse|work_items)/\S+)[.,]?$", re.I)
+    r"(#\d+|(?-i:[A-Z][A-Z0-9]+-\d+)|https?://\S+/(issues|pull|browse|work_items)/\S+)[.,]?$", re.I)
 CODE_HEAD = re.compile(
     r"^(if|for|while|return|import|from|def|class|const|let|var|function|public|private|protected"
     r"|static|using|print|console\.|System\.|await|async|try|catch|else|switch|case|select|insert"
@@ -52,6 +58,13 @@ STRINGS = re.compile(r'"(?:\\.|[^"\\])*"|' + r"'(?:\\.|[^'\\])*'")
 def ext_of(path):
     base = path.rsplit("/", 1)[-1].lower()
     return base.rsplit(".", 1)[-1] if "." in base else base
+
+
+def starts_comment(code, pos, marker):
+    if marker == "#":
+        # shortcut: "x=1#c" is missed, but shell "${#arr}" and "$#" are not comments.
+        return pos == 0 or code[pos - 1].isspace()
+    return not (marker == "//" and pos > 0 and code[pos - 1] == ":")
 
 
 def comments_in(lines, ext):
@@ -70,17 +83,32 @@ def comments_in(lines, ext):
     for i, raw in enumerate(lines):
         line = raw.strip()
         text = None
+        scan = True
         if open_block:
-            end = open_block[1]
-            text = line.split(end, 1)[0].strip(" *")
+            start, end, is_string = open_block
             if end in line:
                 open_block = None
-        else:
+            if is_string:
+                # Code after the closing quotes can still carry a comment.
+                line = "" if open_block else line.split(end, 1)[1]
+            else:
+                text = line.split(end, 1)[0].strip(" *")
+                scan = False
+        if scan and line:
             # Strings are blanked at equal length so "http://x" is not a comment and offsets still match.
             code = STRINGS.sub(lambda s: s.group()[0] + " " * (len(s.group()) - 2) + s.group()[-1], line)
             for start, end in blocks:
                 pos = code.find(start)
                 if pos < 0:
+                    continue
+                if start == end and code[:pos].strip():
+                    # A triple quote after code opens a string literal, not a docstring.
+                    if code.count(start) >= 2:
+                        close = code.index(end, pos + len(start)) + len(end)
+                        code = code[:pos] + " " * (close - pos) + code[close:]
+                    else:
+                        open_block = (start, end, True)
+                        code = code[:pos]
                     continue
                 is_doc = line.startswith(DOC_OPENERS)
                 rest = line[pos + len(start):]
@@ -89,17 +117,19 @@ def comments_in(lines, ext):
                         text = rest.split(end, 1)[0].strip()
                     else:
                         text = rest.strip()
-                        open_block = (start, end)
+                        open_block = (start, end, False)
                 elif end in rest:
                     text = rest.split(end, 1)[0].strip(" *")
                 else:
                     text = rest.strip(" *")
-                    open_block = (start, end)
+                    open_block = (start, end, False)
                 break
             if text is None:
                 for m in line_marks:
                     pos = code.find(m)
-                    if pos >= 0 and not (m == "//" and pos > 0 and code[pos - 1] == ":"):
+                    while pos >= 0 and not starts_comment(code, pos, m):
+                        pos = code.find(m, pos + 1)
+                    if pos >= 0:
                         text = line[pos + len(m):].strip()
                         is_doc = line[pos:].startswith(DOC_OPENERS)
                         break
@@ -211,8 +241,18 @@ def file_as_diff(path, cwd):
 def load_allowlist(path):
     if path and os.path.exists(path):
         with open(path, encoding="utf-8") as f:
-            return [l.rstrip("\n") for l in f if l.strip() and not l.startswith("#")]
+            return [l.rstrip("\n") for l in f if l.strip() and not re.match(r"#(\s|$)", l)]
     return []
+
+
+def edited_only(issues, path, new_text):
+    """Keep issues on lines this edit wrote; new_text None (a Write) keeps them all."""
+    if new_text is None:
+        return issues
+    written = {l.strip() for l in new_text.splitlines() if l.strip()}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+    return [x for x in issues if 0 < x[1] <= len(lines) and lines[x[1] - 1].strip() in written]
 
 
 def hook_main(args):
@@ -222,7 +262,8 @@ def hook_main(args):
         payload = json.load(sys.stdin)
     except ValueError:
         return 0
-    path = (payload.get("tool_input") or {}).get("file_path")
+    tool_input = payload.get("tool_input") or {}
+    path = tool_input.get("file_path")
     cwd = payload.get("cwd") or os.getcwd()
     if not path or not os.path.isfile(path):
         return 0
@@ -230,6 +271,11 @@ def hook_main(args):
                              capture_output=True).returncode == 0
     diff = git("diff", "-U0", "HEAD", "--", path, cwd=cwd) if tracked else file_as_diff(path, cwd)
     issues = find_issues(diff, args.max_block, load_allowlist(os.path.join(cwd, args.allowlist)))
+    # The diff is against HEAD, so without this every later edit repeats the file's older findings.
+    edits = tool_input.get("edits")
+    new_text = "\n".join(e.get("new_string", "") for e in edits) if isinstance(edits, list) \
+        else tool_input.get("new_string")
+    issues = edited_only(issues, path, new_text)
     if issues:
         lines = "\n".join(f"{p}:{n}: {r}" for p, n, r in issues)
         print(json.dumps({"hookSpecificOutput": {
@@ -251,11 +297,20 @@ def self_test():
     assert reasons("a.sql", ["-- new: index on user_id"]) == [(1, "history")]
     assert reasons("a.rb", ["# used to be async"]) == [(1, "history")]
     assert reasons("a.js", ["// no longer needed after v2"]) == [(1, "history")]
+    assert reasons("a.ts", ["// Token used to sign the webhook payload."]) == []
+    assert reasons("a.ts", ["// The lock is no longer held here, so re-check the state"]) == []
+    assert reasons("a.py", ["# Returns the previously cached value when the key is missing"]) == []
+    assert reasons("a.sql", ["-- This used to be a full index."]) == [(1, "history")]
+    assert reasons("a.ts", ["// We used to poll here"]) == [(1, "history")]
+    assert reasons("a.go", ["// This is no longer needed"]) == [(1, "history")]
+    assert reasons("a.py", ["# It was previously a dict"]) == [(1, "history")]
     # bare issue refs
     assert reasons("a.py", ["# #1234"]) == [(1, "issue-ref")]
     assert reasons("a.java", ["// JIRA-99"]) == [(1, "issue-ref")]
     assert reasons("a.ts", ["// see https://github.com/x/y/issues/12"]) == [(1, "issue-ref")]
     assert reasons("a.ts", ["// Retry here: PROJ-12 tracks the upstream fix."]) == []
+    assert reasons("a.py", ["# utf-8"]) == []
+    assert reasons("a.go", ["// sha-256"]) == []
     # commented-out code
     assert reasons("a.py", ["# result = compute(x)"]) == [(1, "dead-code")]
     assert reasons("a.ts", ["// console.log(user);"]) == [(1, "dead-code")]
@@ -288,6 +343,13 @@ def self_test():
     assert reasons("a.py", ['f("# import os")  # no longer']) == [(1, "history")]
     assert reasons("a.py", ['f("# import os")  # Keep: the API wants it.']) == []
     assert reasons("a.txt", ["previously nothing"]) == []
+    assert reasons("a.sh", ["echo ${#arr[@]}"]) == []
+    assert reasons("a.sh", ["n=$#"]) == []
+    assert reasons("a.sh", ["echo ${#arr[@]}  # no longer"]) == [(1, "history")]
+    assert reasons("a.py", ['q = """', "SELECT * FROM users;", '"""']) == []
+    assert reasons("a.py", ['q = """'] + ["  col_%d," % i for i in range(7)] + ['"""']) == []
+    assert reasons("a.py", ['q = """SELECT 1;"""', "# previously"]) == [(2, "history")]
+    assert reasons("a.py", ['q = """', "SELECT 1;", '"""  # no longer']) == [(3, "history")]
     # real why / trap / coupling comments pass
     good = [
         ("a.py", "# Sleep before retry: the API rate-limits bursts under 200ms."),
@@ -308,6 +370,19 @@ def self_test():
     d = mkdiff("a.py", ["# previously"]) + (
         "diff --git a/b.py b/b.py\n--- a/b.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-# previously\n")
     assert [p for p, _, _ in find_issues(d)] == ["a.py"]
+    # allowlist file: "# " lines are notes, "#\d+" is a regex
+    with tempfile.TemporaryDirectory() as tmp:
+        allow = os.path.join(tmp, "allow")
+        with open(allow, "w", encoding="utf-8") as f:
+            f.write("# notes start with a hash and a space\n#\\d+\n")
+        assert load_allowlist(allow) == [r"#\d+"]
+        # hook: only the comments this edit wrote, not the file's older uncommitted ones
+        src = os.path.join(tmp, "a.py")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write("# previously A\nx = 1\n# no longer B\n")
+        issues = find_issues(mkdiff("a.py", ["# previously A", "x = 1", "# no longer B"]))
+        assert [n for _, n, _ in edited_only(issues, src, "# no longer B\n")] == [3]
+        assert [n for _, n, _ in edited_only(issues, src, None)] == [1, 3]
     print("self-test ok")
 
 
