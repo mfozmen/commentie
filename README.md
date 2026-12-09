@@ -102,6 +102,14 @@ Skip patterns with a `.commentie-allow` file at the repo root, one regex per
 line. Lines starting with `# ` are notes; a regex like `#\d+` is kept. Change
 the long-block threshold with `--max-block N` (default 5).
 
+An upper-case `WORD-123` comment reads as a ticket key, so a bare `# UTF-8` or
+`// SHA-256` is flagged. Allow the names your code uses:
+
+```
+# encodings and algorithms, not ticket keys
+^(UTF|SHA|AES|ISO)-\d+$
+```
+
 ## Evals
 
 ```
