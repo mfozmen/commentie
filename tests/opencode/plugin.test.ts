@@ -18,6 +18,8 @@ test("registers the rule, commands and critic", async () => {
   expect(config.agent["comment-critic"].mode).toBe("subagent")
   expect(config.agent["comment-critic"].permission.edit).toBe("deny")
   expect(config.agent["comment-critic"].prompt).not.toContain("---")
+  expect(config.agent["comment-critic"].prompt).not.toContain("CLAUDE_PLUGIN_ROOT")
+  expect(config.agent["comment-critic"].prompt).toContain("skills/comments/SKILL.md")
   expect(config.command["commentie-cleanup"].template).not.toContain("CLAUDE_PLUGIN_ROOT")
 
   const system = { system: [] as string[] }

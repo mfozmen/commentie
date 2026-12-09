@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 LINE_MARKERS = {
     "#": {"py", "rb", "sh", "bash", "zsh", "yaml", "yml", "toml", "pl", "r", "ps1",
@@ -30,13 +31,19 @@ BLOCK_MARKERS = {
 }
 DOC_OPENERS = ("/**", "///", '"""', "'''")
 
+# "previously", "used to" and "no longer" also appear in real traps ("Token used to sign",
+# "Previously cached values", "No longer than 255"), so they count only in history-shaped phrases.
 HISTORY = re.compile(
-    r"(?<![\w-])(previously|changed (from|to|in|since)|now we|fix(ed|es) (a |the )?(bug|issue|crash|typo)"
-    r"|used to|no longer|new:|old:|old (code|version|implementation|way)|renamed from|moved from"
+    r"^previously(,|\s+(this|it|we|that|they|the|a|an|there)\b|$)"
+    r"|^(used to|formerly)(?![\w-])|^no longer(?![\w-])(?! than)|^replaced .+ with\b"
+    r"|(?<![\w-])((this|it|we|that|they|which) used to|used to be|(was|were) previously"
+    r"|no longer (needed|used|required|necessary))(?![\w-])"
+    r"|(?<![\w-])(changed (from|to|in|since)|now we|fix(ed|es) (a |the )?(bug|issue|crash|typo)"
+    r"|new:|old:|old (code|version|implementation|way)|renamed from|moved from"
     r"|refactored (from|out)|was (removed|added|replaced))(?![\w-])", re.I)
 ISSUE_ONLY = re.compile(
     r"^(see |fixes |closes |refs? |resolves |related:? )?"
-    r"(#\d+|[A-Z][A-Z0-9]+-\d+|https?://\S+/(issues|pull|browse|work_items)/\S+)[.,]?$", re.I)
+    r"(#\d+|(?-i:[A-Z][A-Z0-9]+-\d+)|https?://\S+/(issues|pull|browse|work_items)/\S+)[.,]?$", re.I)
 CODE_HEAD = re.compile(
     r"^(if|for|while|return|import|from|def|class|const|let|var|function|public|private|protected"
     r"|static|using|print|console\.|System\.|await|async|try|catch|else|switch|case|select|insert"
@@ -54,6 +61,13 @@ def ext_of(path):
     return base.rsplit(".", 1)[-1] if "." in base else base
 
 
+def starts_comment(code, pos, marker):
+    if marker == "#":
+        # shortcut: "x=1#c" is missed, but shell "${#arr}" and "$#" are not comments.
+        return pos == 0 or code[pos - 1].isspace()
+    return not (marker == "//" and pos > 0 and code[pos - 1] == ":")
+
+
 def comments_in(lines, ext):
     """Yield (index, text, is_doc, block_id) for the comment text on each line.
 
@@ -67,20 +81,41 @@ def comments_in(lines, ext):
     is_doc = False
     block_id = 0
     prev_was_comment = False
+    # shortcut: only the diff run is seen, so a "(" on an unchanged line above is missed; read the file to fix.
+    prev_code = ""
     for i, raw in enumerate(lines):
         line = raw.strip()
         text = None
+        scan = True
         if open_block:
-            end = open_block[1]
-            text = line.split(end, 1)[0].strip(" *")
+            start, end, is_string = open_block
             if end in line:
                 open_block = None
-        else:
+            if is_string:
+                # Code after the closing quotes can still carry a comment.
+                line = "" if open_block else line.split(end, 1)[1]
+            else:
+                text = line.split(end, 1)[0].strip(" *")
+                scan = False
+        if scan and line:
             # Strings are blanked at equal length so "http://x" is not a comment and offsets still match.
             code = STRINGS.sub(lambda s: s.group()[0] + " " * (len(s.group()) - 2) + s.group()[-1], line)
             for start, end in blocks:
                 pos = code.find(start)
                 if pos < 0:
+                    continue
+                # A triple quote after code, or after a line ending in "(", ",", "=" and the like,
+                # is a string literal, not a docstring.
+                if start == end and (code[:pos].strip() or prev_code.endswith(tuple("(,=[{+"))):
+                    while pos >= 0:
+                        close = code.find(end, pos + len(start))
+                        if close < 0:
+                            open_block = (start, end, True)
+                            code = code[:pos]
+                            break
+                        close += len(end)
+                        code = code[:pos] + " " * (close - pos) + code[close:]
+                        pos = code.find(start)
                     continue
                 is_doc = line.startswith(DOC_OPENERS)
                 rest = line[pos + len(start):]
@@ -89,20 +124,25 @@ def comments_in(lines, ext):
                         text = rest.split(end, 1)[0].strip()
                     else:
                         text = rest.strip()
-                        open_block = (start, end)
+                        open_block = (start, end, False)
                 elif end in rest:
                     text = rest.split(end, 1)[0].strip(" *")
                 else:
                     text = rest.strip(" *")
-                    open_block = (start, end)
+                    open_block = (start, end, False)
                 break
             if text is None:
                 for m in line_marks:
                     pos = code.find(m)
-                    if pos >= 0 and not (m == "//" and pos > 0 and code[pos - 1] == ":"):
+                    while pos >= 0 and not starts_comment(code, pos, m):
+                        pos = code.find(m, pos + 1)
+                    if pos >= 0:
                         text = line[pos + len(m):].strip()
                         is_doc = line[pos:].startswith(DOC_OPENERS)
                         break
+        if raw.strip() and not (open_block and not open_block[2]) \
+                and not raw.strip().startswith(tuple(line_marks)):
+            prev_code = raw.strip()
         if text is None:
             prev_was_comment = False
             is_doc = False
@@ -211,8 +251,31 @@ def file_as_diff(path, cwd):
 def load_allowlist(path):
     if path and os.path.exists(path):
         with open(path, encoding="utf-8") as f:
-            return [l.rstrip("\n") for l in f if l.strip() and not l.startswith("#")]
+            return [l.rstrip("\n") for l in f if l.strip() and not re.match(r"#(\s|$)", l)]
     return []
+
+
+def edited_only(issues, path, edits):
+    """Keep issues on lines an edit wrote. edits is [(old_string, new_string)]; None (a Write) keeps all."""
+    if edits is None:
+        return issues
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    lines = text.splitlines()
+    written = set()
+    for old, new in edits:
+        if not new.strip():
+            continue
+        # Lines new_string shares with old_string are context Claude copied to make the match unique.
+        context = {l.strip() for l in old.splitlines()}
+        start = text.find(new)
+        while start >= 0:
+            first = text.count("\n", 0, start) + 1
+            for no in range(first, first + new.rstrip("\n").count("\n") + 1):
+                if no <= len(lines) and lines[no - 1].strip() not in context:
+                    written.add(no)
+            start = text.find(new, start + len(new))
+    return [x for x in issues if x[1] in written]
 
 
 def hook_main(args):
@@ -222,7 +285,8 @@ def hook_main(args):
         payload = json.load(sys.stdin)
     except ValueError:
         return 0
-    path = (payload.get("tool_input") or {}).get("file_path")
+    tool_input = payload.get("tool_input") or {}
+    path = tool_input.get("file_path")
     cwd = payload.get("cwd") or os.getcwd()
     if not path or not os.path.isfile(path):
         return 0
@@ -230,6 +294,14 @@ def hook_main(args):
                              capture_output=True).returncode == 0
     diff = git("diff", "-U0", "HEAD", "--", path, cwd=cwd) if tracked else file_as_diff(path, cwd)
     issues = find_issues(diff, args.max_block, load_allowlist(os.path.join(cwd, args.allowlist)))
+    # The diff is against HEAD, so without this every later edit repeats the file's older findings.
+    if isinstance(tool_input.get("edits"), list):
+        edits = [(e.get("old_string", ""), e.get("new_string", "")) for e in tool_input["edits"]]
+    elif "new_string" in tool_input:
+        edits = [(tool_input.get("old_string", ""), tool_input["new_string"])]
+    else:
+        edits = None
+    issues = edited_only(issues, path, edits)
     if issues:
         lines = "\n".join(f"{p}:{n}: {r}" for p, n, r in issues)
         print(json.dumps({"hookSpecificOutput": {
@@ -251,11 +323,25 @@ def self_test():
     assert reasons("a.sql", ["-- new: index on user_id"]) == [(1, "history")]
     assert reasons("a.rb", ["# used to be async"]) == [(1, "history")]
     assert reasons("a.js", ["// no longer needed after v2"]) == [(1, "history")]
+    assert reasons("a.ts", ["// Token used to sign the webhook payload."]) == []
+    assert reasons("a.ts", ["// The lock is no longer held here, so re-check the state"]) == []
+    assert reasons("a.py", ["# Returns the previously cached value when the key is missing"]) == []
+    assert reasons("a.sql", ["-- This used to be a full index."]) == [(1, "history")]
+    assert reasons("a.ts", ["// We used to poll here"]) == [(1, "history")]
+    assert reasons("a.go", ["// This is no longer needed"]) == [(1, "history")]
+    assert reasons("a.py", ["# It was previously a dict"]) == [(1, "history")]
+    assert reasons("a.py", ["# Previously cached values are evicted first."]) == []
+    assert reasons("a.py", ["# Previously, we cached every row"]) == [(1, "history")]
+    assert reasons("a.sql", ["-- No longer than 255 chars: varchar(255)."]) == []
+    assert reasons("a.ts", ["// Formerly a Map"]) == [(1, "history")]
+    assert reasons("a.ts", ["// Replaced the regex with a parser"]) == [(1, "history")]
     # bare issue refs
     assert reasons("a.py", ["# #1234"]) == [(1, "issue-ref")]
     assert reasons("a.java", ["// JIRA-99"]) == [(1, "issue-ref")]
     assert reasons("a.ts", ["// see https://github.com/x/y/issues/12"]) == [(1, "issue-ref")]
     assert reasons("a.ts", ["// Retry here: PROJ-12 tracks the upstream fix."]) == []
+    assert reasons("a.py", ["# utf-8"]) == []
+    assert reasons("a.go", ["// sha-256"]) == []
     # commented-out code
     assert reasons("a.py", ["# result = compute(x)"]) == [(1, "dead-code")]
     assert reasons("a.ts", ["// console.log(user);"]) == [(1, "dead-code")]
@@ -288,6 +374,17 @@ def self_test():
     assert reasons("a.py", ['f("# import os")  # no longer']) == [(1, "history")]
     assert reasons("a.py", ['f("# import os")  # Keep: the API wants it.']) == []
     assert reasons("a.txt", ["previously nothing"]) == []
+    assert reasons("a.sh", ["echo ${#arr[@]}"]) == []
+    assert reasons("a.sh", ["n=$#"]) == []
+    assert reasons("a.sh", ["echo ${#arr[@]}  # no longer"]) == [(1, "history")]
+    assert reasons("a.py", ['q = """', "SELECT * FROM users;", '"""']) == []
+    assert reasons("a.py", ['q = """'] + ["  col_%d," % i for i in range(7)] + ['"""']) == []
+    assert reasons("a.py", ['q = """SELECT 1;"""', "# previously"]) == [(2, "history")]
+    assert reasons("a.py", ['q = """', "SELECT 1;", '"""  # no longer']) == [(3, "history")]
+    assert reasons("a.py", ['q = """a""" + """', "# previously inside string", '"""']) == []
+    assert reasons("a.py", ["run(", '    """', "    SELECT 1;", "    # previously", '    """', ")"]) == []
+    assert reasons("a.py", ["def f():", '    """previously a dict"""']) == [(2, "history")]
+    assert reasons("a.py", ["# see foo,", '"""previously a dict"""']) == [(2, "history")]
     # real why / trap / coupling comments pass
     good = [
         ("a.py", "# Sleep before retry: the API rate-limits bursts under 200ms."),
@@ -308,6 +405,30 @@ def self_test():
     d = mkdiff("a.py", ["# previously"]) + (
         "diff --git a/b.py b/b.py\n--- a/b.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-# previously\n")
     assert [p for p, _, _ in find_issues(d)] == ["a.py"]
+    # allowlist file: "# " lines are notes, "#\d+" is a regex
+    with tempfile.TemporaryDirectory() as tmp:
+        allow = os.path.join(tmp, "allow")
+        with open(allow, "w", encoding="utf-8") as f:
+            f.write("# notes start with a hash and a space\n#\\d+\n")
+        assert load_allowlist(allow) == [r"#\d+"]
+        # hook: only the comments this edit wrote, not the file's older uncommitted ones
+        src = os.path.join(tmp, "a.py")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write("# previously A\nx = 1\n# no longer B\n")
+        issues = find_issues(mkdiff("a.py", ["# previously A", "x = 1", "# no longer B"]))
+        assert [n for _, n, _ in edited_only(issues, src, [("", "# no longer B\n")])] == [3]
+        assert [n for _, n, _ in edited_only(issues, src, None)] == [1, 3]
+        # a partial-line edit still counts its line
+        assert [n for _, n, _ in edited_only(issues, src, [("B", "no longer B")])] == [3]
+        # context copied from old_string is not reported
+        ctx = [("# previously A\n", "# previously A\nx = 1\n# no longer B\n")]
+        assert [n for _, n, _ in edited_only(issues, src, ctx)] == [3]
+        # a line elsewhere with the same text as a written line is not this edit's
+        with open(src, "w", encoding="utf-8") as f:
+            f.write("# no longer B\nx = 1\ny = 2  # no longer B\n")
+        issues = find_issues(mkdiff("a.py", ["# no longer B", "x = 1", "y = 2  # no longer B"]))
+        assert [n for _, n, _ in edited_only(issues, src, [("y = 2", "y = 2  # no longer B")])] == [3]
+        assert [n for _, n, _ in edited_only(issues, src, [("y = 2\n", "")])] == []
     print("self-test ok")
 
 

@@ -68,7 +68,7 @@ export const Commentie: Plugin = async (input, rawOptions?: PluginOptions) => {
       cfg.agent ??= {}
       cfg.agent["comment-critic"] ??= {
         description:
-          "Read-only review of the comments ADDED in a diff range. Reports narrative comments as one warning-level finding, raised once per branch, never a blocker.",
+          "Review of the comments ADDED in a diff range. Reports narrative comments as one warning-level finding, raised once per branch, never a blocker. Never edits code.",
         mode: "subagent",
         prompt: critic,
         steps: 15,
