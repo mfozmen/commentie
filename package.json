@@ -28,7 +28,10 @@
     "name": "Mehmet Fahri Özmen"
   },
   "homepage": "https://github.com/mfozmen/commentie",
-  "repository": "https://github.com/mfozmen/commentie",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mfozmen/commentie.git"
+  },
   "license": "MIT",
   "engines": {
     "opencode": ">=1.19.0"
